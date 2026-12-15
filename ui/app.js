@@ -4,10 +4,10 @@
 
 // ─── State ───
 let ws = null;
-let reconnectTimer = null;
 let isAgentBusy = false;
 let currentFiles = [];
 let currentKBFiles = [];
+let activeFileItem = null;
 
 // ─── DOM refs ───
 const $ = (sel) => document.querySelector(sel);
@@ -77,10 +77,6 @@ function updateIndicator(activeBtn) {
 // WEBSOCKET
 // ═══════════════════════════════════════════
 function connectWS() {
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
-  }
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   ws = new WebSocket(`${proto}//${location.host}/ws`);
 
@@ -92,7 +88,7 @@ function connectWS() {
   ws.onclose = () => {
     statusDot.className = 'status-dot error';
     statusText.textContent = 'Disconnected';
-    reconnectTimer = setTimeout(connectWS, 3000);
+    setTimeout(connectWS, 3000);
   };
 
   ws.onerror = () => {
@@ -255,7 +251,7 @@ function renderFilesList(files) {
     return;
   }
   filesList.innerHTML = files.map(f => `
-    <div class="file-item" data-name="${escapeAttr(f.name)}">
+    <div class="file-item" data-name="${escapeAttr(f.name)}" onclick="selectFile('${escapeAttr(f.name)}', this)">
       <div class="file-item-icon">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
       </div>
@@ -268,6 +264,7 @@ function renderFilesList(files) {
 }
 
 async function selectFile(name, el) {
+  // Highlight active
   $$('.file-item').forEach(i => i.classList.remove('active'));
   if (el) el.classList.add('active');
 
@@ -283,6 +280,7 @@ async function selectFile(name, el) {
     fileViewerContent.innerHTML = `<div class="empty-state"><p>Failed to load file</p></div>`;
   }
 }
+window.selectFile = selectFile;
 
 // ═══════════════════════════════════════════
 // KNOWLEDGE BASE TAB
@@ -291,7 +289,7 @@ async function loadKB() {
   kbGrid.innerHTML = `<div class="kb-loading"><div class="spinner"></div><p>Loading knowledge base…</p></div>`;
 
   try {
-    const res = await fetch('/api/wiki?include_meta=true');
+    const res = await fetch('/api/wiki');
     const data = await res.json();
     currentKBFiles = data.files || [];
     kbFileCount.textContent = currentKBFiles.length;
@@ -299,10 +297,20 @@ async function loadKB() {
     if (currentKBFiles.length) {
       const latest = currentKBFiles.reduce((a, b) => new Date(a.modified) > new Date(b.modified) ? a : b);
       kbLastUpdated.textContent = formatDate(latest.modified);
-    } else {
-      kbLastUpdated.textContent = '—';
     }
 
+    // Fetch previews for all files
+    const previews = await Promise.all(
+      currentKBFiles.map(async (f) => {
+        try {
+          const r = await fetch(`/api/wiki/${encodeURIComponent(f.name)}`);
+          const d = await r.json();
+          return { ...f, content: d.content || '' };
+        } catch { return { ...f, content: '' }; }
+      })
+    );
+
+    currentKBFiles = previews;
     renderKBGrid(currentKBFiles);
   } catch (err) {
     kbGrid.innerHTML = `<div class="kb-loading"><p>Failed to load knowledge base</p></div>`;
@@ -316,10 +324,10 @@ function renderKBGrid(files) {
   }
   kbGrid.innerHTML = files.map(f => {
     const title = f.name.replace(/\.md$/, '').replace(/_/g, ' ');
-    const preview = f.preview ?? getPreview(f.content, 150);
-    const tags = f.tags ?? extractTags(f.content);
+    const preview = getPreview(f.content, 150);
+    const tags = extractTags(f.content);
     return `
-      <div class="kb-card" data-name="${escapeAttr(f.name)}">
+      <div class="kb-card" onclick="openKBArticle('${escapeAttr(f.name)}')">
         <div class="kb-card-title">${escapeHtml(title)}</div>
         <div class="kb-card-preview">${escapeHtml(preview)}</div>
         <div class="kb-card-footer">
@@ -341,19 +349,17 @@ async function openKBArticle(name) {
     kbModalBody.innerHTML = renderMarkdown(cached.content);
   } else {
     kbModalBody.innerHTML = `<div class="kb-loading"><div class="spinner"></div></div>`;
-    kbModalOverlay.classList.add('open');
     try {
       const res = await fetch(`/api/wiki/${encodeURIComponent(name)}`);
       const data = await res.json();
-      if (cached) cached.content = data.content;
       kbModalBody.innerHTML = renderMarkdown(data.content);
     } catch {
       kbModalBody.innerHTML = `<p>Failed to load article.</p>`;
     }
-    return;
   }
   kbModalOverlay.classList.add('open');
 }
+window.openKBArticle = openKBArticle;
 
 function closeKBModal() {
   kbModalOverlay.classList.remove('open');
@@ -362,24 +368,19 @@ function closeKBModal() {
 // ═══════════════════════════════════════════
 // UTILITIES
 // ═══════════════════════════════════════════
-function initMarkdown() {
-  if (typeof marked !== 'undefined') {
-    marked.setOptions({
-      highlight: function(code, lang) {
-        if (typeof hljs !== 'undefined' && lang && hljs.getLanguage(lang)) {
-          return hljs.highlight(code, { language: lang }).value;
-        }
-        return code;
-      },
-      breaks: true
-    });
-  }
-}
-
 function renderMarkdown(text) {
   if (!text) return '';
   try {
     if (typeof marked !== 'undefined') {
+      marked.setOptions({
+        highlight: function(code, lang) {
+          if (typeof hljs !== 'undefined' && lang && hljs.getLanguage(lang)) {
+            return hljs.highlight(code, { language: lang }).value;
+          }
+          return code;
+        },
+        breaks: true
+      });
       return marked.parse(text);
     }
   } catch (e) { /* fall through */ }
@@ -450,7 +451,6 @@ function showToast(msg) {
 // EVENT LISTENERS
 // ═══════════════════════════════════════════
 function init() {
-  initMarkdown();
   initTabs();
   connectWS();
 
@@ -472,12 +472,6 @@ function init() {
 
   // Files tab
   refreshFilesBtn.addEventListener('click', loadFiles);
-  filesList.addEventListener('click', (e) => {
-    const item = e.target.closest('.file-item');
-    if (item && item.dataset.name) {
-      selectFile(item.dataset.name, item);
-    }
-  });
   fileSearchInput.addEventListener('input', () => {
     const q = fileSearchInput.value.toLowerCase();
     const filtered = currentFiles.filter(f => f.name.toLowerCase().includes(q));
@@ -486,18 +480,10 @@ function init() {
 
   // KB tab
   refreshKBBtn.addEventListener('click', loadKB);
-  kbGrid.addEventListener('click', (e) => {
-    const card = e.target.closest('.kb-card');
-    if (card && card.dataset.name) {
-      openKBArticle(card.dataset.name);
-    }
-  });
   kbSearchInput.addEventListener('input', () => {
     const q = kbSearchInput.value.toLowerCase();
     const filtered = currentKBFiles.filter(f =>
       f.name.toLowerCase().includes(q) ||
-      (f.preview && f.preview.toLowerCase().includes(q)) ||
-      (f.tags && f.tags.some(t => t.toLowerCase().includes(q))) ||
       (f.content && f.content.toLowerCase().includes(q))
     );
     renderKBGrid(filtered);

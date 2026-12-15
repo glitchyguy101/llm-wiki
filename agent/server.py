@@ -6,12 +6,14 @@ Serves the UI and provides:
 """
 
 import json
+import os
 import sys
 from pathlib import Path
+from datetime import datetime
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 
@@ -49,12 +51,12 @@ async def root():
 # Wiki REST API
 # ─────────────────────────────────────────────
 @app.get("/api/wiki")
-def api_list_wiki(include_meta: bool = False):
-    return list_wiki_files(include_meta=include_meta)
+async def api_list_wiki():
+    return list_wiki_files()
 
 
 @app.get("/api/wiki/{filename:path}")
-def api_read_wiki(filename: str):
+async def api_read_wiki(filename: str):
     result = read_wiki_file(filename)
     if "error" in result:
         raise HTTPException(status_code=404, detail=result["error"])
@@ -62,7 +64,7 @@ def api_read_wiki(filename: str):
 
 
 @app.post("/api/wiki/{filename:path}")
-def api_write_wiki(filename: str, body: dict):
+async def api_write_wiki(filename: str, body: dict):
     content = body.get("content", "")
     result = write_wiki_file(filename, content)
     if "error" in result:
@@ -71,7 +73,7 @@ def api_write_wiki(filename: str, body: dict):
 
 
 @app.delete("/api/wiki/{filename:path}")
-def api_delete_wiki(filename: str):
+async def api_delete_wiki(filename: str):
     result = delete_wiki_file(filename)
     if "error" in result:
         raise HTTPException(status_code=404, detail=result["error"])
@@ -89,12 +91,7 @@ async def websocket_endpoint(websocket: WebSocket):
     try:
         while True:
             raw = await websocket.receive_text()
-            try:
-                data = json.loads(raw)
-            except json.JSONDecodeError:
-                await websocket.send_text(json.dumps({"type": "error", "content": "Invalid JSON payload."}))
-                continue
-
+            data = json.loads(raw)
             task = data.get("message", "").strip()
 
             if not task:

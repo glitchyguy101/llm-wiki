@@ -4,179 +4,112 @@ The agent can read/write wiki files, list notes, execute Python code, and search
 """
 
 import os
-import re
 import subprocess
 import sys
-from datetime import datetime
+import glob
+import re
 from pathlib import Path
+from datetime import datetime
+from google.genai import types
+import serpapi
 
-BASE_DIR = Path(__file__).parent.parent
-WIKI_DIR = BASE_DIR / "wiki"
-RAW_DIR = BASE_DIR / "raw"
-CLIPPINGS_DIR = BASE_DIR / "Clippings"
-SKILL_DIR = BASE_DIR / "Skills"
-
-for _d in (WIKI_DIR, RAW_DIR, CLIPPINGS_DIR, SKILL_DIR):
-    _d.mkdir(exist_ok=True)
-
+WIKI_DIR = Path(__file__).parent.parent / "wiki"
+WIKI_DIR.mkdir(exist_ok=True)
+RAW_DIR = Path(__file__).parent.parent / "raw"
+RAW_DIR.mkdir(exist_ok=True)
+CLIPPINGS_DIR = Path(__file__).parent.parent / "Clippings"
+CLIPPINGS_DIR.mkdir(exist_ok=True)
+SKILL_DIR = Path(__file__).parent.parent / "Skills"
+SKILL_DIR.mkdir(exist_ok=True)
 
 # ─────────────────────────────────────────────
-# Shared File Helpers
+# Tool: Read a raw file (filename with .txt .md .docx .html .json .csv or regex)
 # ─────────────────────────────────────────────
-def _safe_resolve(base_dir: Path, filename: str) -> Path | None:
-    """Resolve filename inside base_dir, preventing path traversal."""
+def read_raw_file(filename: str) -> dict:
+    """Read the content of a raw file by name (relative to raw/)."""
+    filename = Path(filename).name
+    path = RAW_DIR / filename
+    if not path.exists():
+        return {"error": f"File '{filename}' not found in raw."}
     try:
-        base_resolved = base_dir.resolve()
-        target = (base_resolved / filename).resolve()
-        if target.is_relative_to(base_resolved):
-            return target
-    except (ValueError, OSError):
-        pass
-    return None
+        content = path.read_text(encoding="utf-8")
+        return {"filename": filename, "content": content, "lines": len(content.splitlines())}
+    except Exception as e:
+        return {"error": str(e)}
 
 
-def _list_dir_files(directory: Path, pattern: str = "**/*") -> dict:
-    """List all matching files in directory with size and modified timestamp."""
-    directory.mkdir(exist_ok=True)
+# ─────────────────────────────────────────────
+# Tool: List raw files
+# ─────────────────────────────────────────────
+def list_raw_files() -> dict:
+    """List all raw files in the raw directory."""
+    files = sorted(RAW_DIR.glob("**/*"))
     result = []
-    for f in sorted(directory.glob(pattern)):
-        if not f.is_file():
-            continue
+    for f in files:
+        rel = f.relative_to(RAW_DIR)
         stat = f.stat()
         result.append({
-            "name": f.relative_to(directory).as_posix(),
+            "name": str(rel),
             "size_bytes": stat.st_size,
             "modified": datetime.fromtimestamp(stat.st_mtime).isoformat(),
         })
     return {"files": result, "count": len(result)}
 
 
-def _read_dir_file(directory: Path, filename: str, label: str) -> dict:
-    """Safely read a UTF-8 text file relative to directory."""
-    path = _safe_resolve(directory, filename)
-    if path is None:
-        return {"error": f"Invalid file path '{filename}'."}
-    if not path.is_file():
-        return {"error": f"File '{filename}' not found in {label}."}
+
+# ─────────────────────────────────────────────
+# Tool: List wiki files
+# ─────────────────────────────────────────────
+def list_wiki_files() -> dict:
+    """List all markdown files in the wiki directory."""
+    files = sorted(WIKI_DIR.glob("**/*.md"))
+    result = []
+    for f in files:
+        rel = f.relative_to(WIKI_DIR)
+        stat = f.stat()
+        result.append({
+            "name": str(rel),
+            "size_bytes": stat.st_size,
+            "modified": datetime.fromtimestamp(stat.st_mtime).isoformat(),
+        })
+    return {"files": result, "count": len(result)}
+
+
+# ─────────────────────────────────────────────
+# Tool: Read a wiki file
+# ─────────────────────────────────────────────
+def read_wiki_file(filename: str) -> dict:
+    """Read the content of a wiki file by name (relative to wiki/)."""
+    path = WIKI_DIR / filename
+    if not path.exists():
+        return {"error": f"File '{filename}' not found in wiki."}
     try:
-        content = path.read_text(encoding="utf-8", errors="replace")
-        return {
-            "filename": path.relative_to(directory.resolve()).as_posix(),
-            "content": content,
-            "lines": len(content.splitlines()),
-        }
+        content = path.read_text(encoding="utf-8")
+        return {"filename": filename, "content": content, "lines": len(content.splitlines())}
     except Exception as e:
         return {"error": str(e)}
 
 
-def _search_dir_files(
-    directory: Path,
-    query: str,
-    pattern: str = "**/*.md",
-    max_matches_per_file: int = 15,
-    max_files: int = 20,
-) -> dict:
-    """Case-insensitive substring search across files in directory."""
-    directory.mkdir(exist_ok=True)
-    query_lower = query.lower()
-    results = []
-    for path in sorted(directory.glob(pattern)):
-        if not path.is_file():
-            continue
-        content = path.read_text(encoding="utf-8", errors="ignore")
-        matches = []
-        for i, line in enumerate(content.splitlines(), 1):
-            if query_lower in line.lower():
-                matches.append({"line": i, "text": line.strip()[:240]})
-                if len(matches) >= max_matches_per_file:
-                    break
-        if matches:
-            results.append({
-                "file": path.relative_to(directory).as_posix(),
-                "matches": matches,
-            })
-            if len(results) >= max_files:
-                break
-    return {"query": query, "results": results, "total_files_matched": len(results)}
-
-
-def _extract_wiki_meta(content: str, max_len: int = 150) -> tuple[str, list[str]]:
-    """Extract a plain-text preview and tag list from markdown content."""
-    tags: list[str] = []
-    tag_match = re.search(r"Tags?:\s*([^\n]+)", content, re.IGNORECASE)
-    if tag_match:
-        tags = [
-            re.sub(r"[\[\]*#]", "", t).strip()
-            for t in re.split(r"[,|;]", tag_match.group(1))
-        ]
-        tags = [t for t in tags if t][:4]
-    else:
-        h1 = re.search(r"^#\s+(.+)", content, re.MULTILINE)
-        if h1:
-            tags = [" ".join(h1.group(1).split()[:2])]
-
-    clean = re.sub(r"^#{1,6}\s+.*$", "", content, flags=re.MULTILINE)
-    clean = re.sub(r"\*\*|__|~~|`", "", clean)
-    clean = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", clean)
-    clean = re.sub(r"\[\[([^\]]+)\]\]", r"\1", clean).strip()
-    lines = [ln.strip() for ln in clean.splitlines() if len(ln.strip()) > 10]
-    preview = " ".join(lines[:5]).strip()
-    if len(preview) > max_len:
-        preview = preview[:max_len] + "…"
-    return preview, tags
-
-
 # ─────────────────────────────────────────────
-# Raw Files Tools
+# Tool: Write / update a wiki file
 # ─────────────────────────────────────────────
-def list_raw_files() -> dict:
-    """List all raw files in the raw directory."""
-    return _list_dir_files(RAW_DIR, "**/*")
-
-
-def read_raw_file(filename: str) -> dict:
-    """Read the content of a raw file by name (relative to raw/)."""
-    return _read_dir_file(RAW_DIR, filename, "raw")
-
-
-# ─────────────────────────────────────────────
-# Wiki Tools
-# ─────────────────────────────────────────────
-def list_wiki_files(include_meta: bool = False) -> dict:
-    """List all markdown files in the wiki directory."""
-    listing = _list_dir_files(WIKI_DIR, "**/*.md")
-    if include_meta:
-        for item in listing["files"]:
-            path = WIKI_DIR / item["name"]
-            try:
-                content = path.read_text(encoding="utf-8", errors="ignore")
-                preview, tags = _extract_wiki_meta(content)
-                item["preview"] = preview
-                item["tags"] = tags
-            except OSError:
-                item["preview"] = ""
-                item["tags"] = []
-    return listing
-
-
-def read_wiki_file(filename: str) -> dict:
-    """Read the content of a wiki file by name (relative to wiki/)."""
-    return _read_dir_file(WIKI_DIR, filename, "wiki")
-
-
 def write_wiki_file(filename: str, content: str) -> dict:
     """Write or overwrite a markdown file in the wiki directory."""
     if not filename.endswith(".md"):
         filename += ".md"
+    # Sanitize path — no escaping the wiki dir
     filename = Path(filename).name
     path = WIKI_DIR / filename
     try:
         path.write_text(content, encoding="utf-8")
-        return {"success": True, "filename": filename, "bytes_written": len(content.encode("utf-8"))}
+        return {"success": True, "filename": filename, "bytes_written": len(content.encode())}
     except Exception as e:
         return {"error": str(e)}
 
 
+# ─────────────────────────────────────────────
+# Tool: Append to a wiki file
+# ─────────────────────────────────────────────
 def append_wiki_file(filename: str, content: str) -> dict:
     """Append content to an existing wiki file (creates it if missing)."""
     if not filename.endswith(".md"):
@@ -185,63 +118,34 @@ def append_wiki_file(filename: str, content: str) -> dict:
     path = WIKI_DIR / filename
     try:
         existing = path.read_text(encoding="utf-8") if path.exists() else ""
-        new_content = f"{existing}\n{content}" if existing else content
+        new_content = existing + "\n" + content
         path.write_text(new_content, encoding="utf-8")
         return {"success": True, "filename": filename, "total_lines": len(new_content.splitlines())}
     except Exception as e:
         return {"error": str(e)}
 
 
+# ─────────────────────────────────────────────
+# Tool: Search wiki
+# ─────────────────────────────────────────────
 def search_wiki(query: str) -> dict:
     """Search all wiki files for a keyword or phrase (case-insensitive)."""
-    return _search_dir_files(WIKI_DIR, query, "**/*.md")
-
-
-def delete_wiki_file(filename: str) -> dict:
-    """Delete a wiki file by name."""
-    filename = Path(filename).name
-    path = WIKI_DIR / filename
-    if not path.is_file():
-        return {"error": f"File '{filename}' not found."}
-    path.unlink()
-    return {"success": True, "deleted": filename}
-
-
-# ─────────────────────────────────────────────
-# Clippings & Skills Tools
-# ─────────────────────────────────────────────
-def list_clippings() -> dict:
-    """List all clipping files in the clippings directory."""
-    return _list_dir_files(CLIPPINGS_DIR, "**/*.md")
-
-
-def read_clipping_file(filename: str) -> dict:
-    """Read the content of a clipping file."""
-    return _read_dir_file(CLIPPINGS_DIR, filename, "Clippings")
-
-
-def search_clippings(query: str) -> dict:
-    """Search all clipping files for a keyword or phrase (case-insensitive)."""
-    return _search_dir_files(CLIPPINGS_DIR, query, "**/*.md")
-
-
-def list_skills() -> dict:
-    """List all skill files in the skills directory."""
-    return _list_dir_files(SKILL_DIR, "**/*")
-
-
-def read_skill_file(filename: str) -> dict:
-    """Read the content of a skill file."""
-    return _read_dir_file(SKILL_DIR, filename, "Skills")
-
-
-def search_skills(query: str) -> dict:
-    """Search all skill files for a keyword or phrase (case-insensitive)."""
-    return _search_dir_files(SKILL_DIR, query, "**/*")
+    query_lower = query.lower()
+    results = []
+    for path in WIKI_DIR.glob("**/*.md"):
+        content = path.read_text(encoding="utf-8", errors="ignore")
+        lines = content.splitlines()
+        matches = []
+        for i, line in enumerate(lines, 1):
+            if query_lower in line.lower():
+                matches.append({"line": i, "text": line.strip()})
+        if matches:
+            results.append({"file": path.name, "matches": matches})
+    return {"query": query, "results": results, "total_files_matched": len(results)}
 
 
 # ─────────────────────────────────────────────
-# Execution & Search Tools
+# Tool: Execute Python code
 # ─────────────────────────────────────────────
 def execute_python(code: str) -> dict:
     """Execute a Python code snippet and return stdout/stderr. Timeout: 15s."""
@@ -263,37 +167,140 @@ def execute_python(code: str) -> dict:
         return {"error": str(e)}
 
 
-def google_search(query: str) -> dict:
-    """Perform a Google web search and return the top results."""
-    api_key = os.getenv("SERPAPI_KEY")
-    if not api_key:
-        return {"error": "SERPAPI_KEY environment variable is not set."}
-    try:
-        import serpapi
-    except ImportError:
-        return {"error": "serpapi package is not installed."}
+# ─────────────────────────────────────────────
+# Tool: Delete a wiki file
+# ─────────────────────────────────────────────
+def delete_wiki_file(filename: str) -> dict:
+    """Delete a wiki file by name."""
+    filename = Path(filename).name
+    path = WIKI_DIR / filename
+    if not path.exists():
+        return {"error": f"File '{filename}' not found."}
+    path.unlink()
+    return {"success": True, "deleted": filename}
 
+# ────────────────────────────────────────────
+# Tool: Google Web-search
+# ────────────────────────────────────────────
+def google_search(query:str) -> dict:
+    """Perform a Google web search and return the top results."""
+    client = serpapi.Client(api_key=os.getenv("SERPAPI_KEY"))
     try:
-        client = serpapi.Client(api_key=api_key)
-        raw_results = client.search(q=query, engine="google")
-        organic = raw_results.get("organic_results", [])[:5]
-        compact = [
-            {
-                "title": r.get("title", ""),
-                "link": r.get("link", ""),
-                "snippet": r.get("snippet", ""),
-            }
-            for r in organic
-        ]
-        return {"results": compact}
+        results = client.search(q=query, engine="google")
+        return {"results": results.get("organic_results", [])}
     except Exception as e:
         return {"error": str(e or "Unknown error during search")}
 
-
+# ____________________________________________
+# Tool: List all tools (for debugging)
+# ____________________________________________
 def list_tools() -> dict:
     """Return a list of all available tools."""
     return {"tools": list(TOOL_MAP.keys())}
 
+# ____________________________________________
+# Tool: list clippings
+# ____________________________________________
+def list_clippings() -> dict:
+    """List all clipping files in the clippings directory."""
+    CLIPPINGS_DIR = Path(__file__).parent.parent / "Clippings"
+    CLIPPINGS_DIR.mkdir(exist_ok=True)
+    files = sorted(CLIPPINGS_DIR.glob("**/*.md"))
+    result = []
+    for f in files:
+        rel = f.relative_to(CLIPPINGS_DIR)
+        stat = f.stat()
+        result.append({
+            "name": str(rel),
+            "size_bytes": stat.st_size,
+            "modified": datetime.fromtimestamp(stat.st_mtime).isoformat(),
+        })
+    return {"files": result, "count": len(result)}
+
+
+# ─────────────────────────────────────────────
+# navigate Clippings folder (for agent to access clippings)
+# ─────────────────────────────────────────────
+def read_clipping_file(filename: str) -> dict:
+    """Read the content of a clipping file."""
+    path = CLIPPINGS_DIR / filename
+    if not path.exists():
+        return {"error": f"File '{filename}' not found."}
+    content = path.read_text(encoding="utf-8", errors="ignore")
+    return {"content": content}
+
+# ─────────────────────────────────────────────
+# Search clippings
+# ─────────────────────────────────────────────
+def search_clippings(query: str) -> dict:
+    """Search all clipping files for a keyword or phrase (case-insensitive)."""
+    CLIPPINGS_DIR = Path(__file__).parent.parent / "Clippings"
+    CLIPPINGS_DIR.mkdir(exist_ok=True)
+    query_lower = query.lower()
+    results = []
+    for path in CLIPPINGS_DIR.glob("**/*.md"):
+        content = path.read_text(encoding="utf-8", errors="ignore")
+        lines = content.splitlines()
+        matches = []
+        for i, line in enumerate(lines, 1):
+            if query_lower in line.lower():
+                matches.append({"line": i, "text": line.strip()})
+        if matches:
+            results.append({"file": path.name, "matches": matches})
+    return {"query": query, "results": results, "total_files_matched": len(results)}
+
+
+# ─────────────────────────────────────────────
+# list skills
+# ─────────────────────────────────────────────
+def list_skills() -> dict:
+    """List all skill files in the skills directory."""
+    SKILL_DIR = Path(__file__).parent.parent / "Skills"
+    SKILL_DIR.mkdir(exist_ok=True)
+    files = sorted(SKILL_DIR.glob("**/*.py"))
+    result = []
+    for f in files:
+        rel = f.relative_to(SKILL_DIR)
+        stat = f.stat()
+        result.append({
+            "name": str(rel),
+            "size_bytes": stat.st_size,
+            "modified": datetime.fromtimestamp(stat.st_mtime).isoformat(),
+        })
+    return {"files": result, "count": len(result)}
+
+
+# ─────────────────────────────────────────────
+# navigate Skills folder (for agent to access skills)
+# ─────────────────────────────────────────────
+def read_skill_file(filename: str) -> dict:
+    """Read the content of a skill file."""
+    path = SKILL_DIR / filename
+    if not path.exists():
+        return {"error": f"File '{filename}' not found."}
+    content = path.read_text(encoding="utf-8", errors="ignore")
+    return {"content": content}
+
+
+# ─────────────────────────────────────────────
+# search skills
+# ─────────────────────────────────────────────
+def search_skills(query: str) -> dict:
+    """Search all skill files for a keyword or phrase (case-insensitive)."""
+    SKILL_DIR = Path(__file__).parent.parent / "Skills"
+    SKILL_DIR.mkdir(exist_ok=True)
+    query_lower = query.lower()
+    results = []
+    for path in SKILL_DIR.glob("**/*.py"):
+        content = path.read_text(encoding="utf-8", errors="ignore")
+        lines = content.splitlines()
+        matches = []
+        for i, line in enumerate(lines, 1):
+            if query_lower in line.lower():
+                matches.append({"line": i, "text": line.strip()})
+        if matches:
+            results.append({"file": path.name, "matches": matches})
+    return {"query": query, "results": results, "total_files_matched": len(results)}
 
 # ─────────────────────────────────────────────
 # Gemini function declarations (tool schemas)
@@ -302,7 +309,11 @@ TOOL_DECLARATIONS = [
     {
         "name": "list_raw_files",
         "description": "List all files in the raw directory.",
-        "parameters": {"type": "object", "properties": {}},
+        "parameters": {
+            "type": "object",
+            "properties": {},
+            #"required": [],
+        },
     },
     {
         "name": "read_raw_file",
@@ -321,7 +332,11 @@ TOOL_DECLARATIONS = [
     {
         "name": "list_wiki_files",
         "description": "List all markdown note files in the wiki knowledge base.",
-        "parameters": {"type": "object", "properties": {}},
+        "parameters": {
+            "type": "object",
+            "properties": {},
+            #"required": [],
+        },
     },
     {
         "name": "read_wiki_file",
@@ -383,7 +398,7 @@ TOOL_DECLARATIONS = [
     },
     {
         "name": "execute_python",
-        "description": "Execute a Python code snippet and return the output. Use for calculations, data processing, or verification.",
+        "description": "Execute a Python code snippet and return the output. Use for calculations, data processing, or verification.(allowed libraries: random, numpy, pandas, json, os, date)",
         "parameters": {
             "type": "object",
             "properties": {
@@ -400,7 +415,9 @@ TOOL_DECLARATIONS = [
         "description": "Delete a wiki note file that is no longer needed.",
         "parameters": {
             "type": "object",
-            "properties": {"filename": {"type": "string"}},
+            "properties": {
+                "filename": {"type": "string"}
+            },
             "required": ["filename"],
         },
     },
@@ -421,12 +438,18 @@ TOOL_DECLARATIONS = [
     {
         "name": "list_tools",
         "description": "List all available tools.",
-        "parameters": {"type": "object", "properties": {}},
+        "parameters": {
+            "type": "object",
+            "properties": {},
+        },
     },
     {
         "name": "list_clippings",
         "description": "List all clipping files in the clippings directory.",
-        "parameters": {"type": "object", "properties": {}},
+        "parameters": {
+            "type": "object",
+            "properties": {},
+        },
     },
     {
         "name": "search_clippings",
@@ -459,8 +482,11 @@ TOOL_DECLARATIONS = [
     {
         "name": "list_skills",
         "description": "List all skill files in the skills directory.",
-        "parameters": {"type": "object", "properties": {}},
-    },
+        "parameters": {
+            "type": "object",
+            "properties": {},
+        },
+    }, 
     {
         "name": "search_skills",
         "description": "Search all skill files for a keyword or phrase (case-insensitive).",
@@ -511,17 +537,11 @@ TOOL_MAP = {
     "list_skills": lambda args: list_skills(),
     "search_skills": lambda args: search_skills(args["query"]),
     "read_skill_file": lambda args: read_skill_file(args["filename"]),
+    
 }
 
 
 def dispatch_tool(name: str, args: dict) -> dict:
-    """Execute a registered tool safely by name with keyword arguments."""
-    handler = TOOL_MAP.get(name)
-    if handler is None:
-        return {"error": f"Unknown tool: {name}"}
-    try:
-        return handler(args)
-    except KeyError as e:
-        return {"error": f"Missing required argument {e} for tool '{name}'."}
-    except Exception as e:
-        return {"error": f"Tool '{name}' failed: {e}"}
+    if name in TOOL_MAP:
+        return TOOL_MAP[name](args)
+    return {"error": f"Unknown tool: {name}"}
