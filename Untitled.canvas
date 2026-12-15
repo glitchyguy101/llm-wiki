@@ -1,0 +1,9 @@
+{
+	"nodes":[
+		{"id":"1014fabeba41ba3c","x":-180,"y":-290,"width":400,"height":50,"type":"file","file":"wiki/index.md"},
+		{"id":"ab321276e2817c80","type":"text","text":"adsdf\n","x":280,"y":-220,"width":250,"height":60}
+	],
+	"edges":[
+		{"id":"281a5b7251b1752e","fromNode":"1014fabeba41ba3c","fromSide":"right","toNode":"ab321276e2817c80","toSide":"left"}
+	]
+}
