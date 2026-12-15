@@ -24,7 +24,7 @@ if not exist ".env" (
 
 :: Install dependencies if needed
 echo  [*] Checking dependencies...
-pip show google-generativeai >nul 2>&1
+pip show google-genai >nul 2>&1
 if errorlevel 1 (
     echo  [*] Installing Python packages...
     pip install -r requirements.txt

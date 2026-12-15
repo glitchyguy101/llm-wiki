@@ -3,11 +3,13 @@ agent.py - Gemini agentic loop.
 Runs an async generator that yields streamed events (thoughts, tool calls, results, final answer).
 """
 
+import asyncio
 import json
 import os
+from functools import lru_cache
 from typing import AsyncGenerator
 from google import genai
-from google.genai.types import FunctionDeclaration, Tool, GoogleSearch, GenerateContentConfig
+from google.genai.types import FunctionDeclaration, Tool, GenerateContentConfig
 from dotenv import load_dotenv
 
 from tools import TOOL_DECLARATIONS, dispatch_tool
@@ -91,68 +93,62 @@ Use the exact parameter names defined in the tool declarations (e.g., use 'filen
 
 
 def _build_tools() -> list:
-    """Corrected for the new google-genai SDK."""
-    declarations = []
-    for decl in TOOL_DECLARATIONS:
-            
-        declarations.append(
-            FunctionDeclaration(
-                name=decl["name"],
-                description=decl["description"],
-                parameters=decl["parameters"],
-            )
+    """Build Gemini Tool declarations once from TOOL_DECLARATIONS."""
+    declarations = [
+        FunctionDeclaration(
+            name=decl["name"],
+            description=decl["description"],
+            parameters=decl["parameters"],
         )
-    
-    # Return both capabilities in the list
-    return [
-        Tool(function_declarations=declarations) # Your Custom Tools
+        for decl in TOOL_DECLARATIONS
     ]
+    return [Tool(function_declarations=declarations)]
+
+
+_CACHED_TOOLS = _build_tools()
+
+
+@lru_cache(maxsize=2)
+def _get_client(api_key: str) -> genai.Client:
+    """Reuse a single genai.Client per API key."""
+    return genai.Client(api_key=api_key)
+
 
 async def run_agent(task: str, history: list) -> AsyncGenerator[dict, None]:
-    
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         yield {"type": "error", "content": "GEMINI_API_KEY not set."}
         return
 
-    # 1. NEW SDK CLIENT
-    client = genai.Client(api_key=api_key)
+    client = _get_client(api_key)
 
-    # 2. Format History for the new SDK
-    # The new SDK prefers simple dicts or Content objects
-    chat_history = []
-    for msg in history[-10:]:
-        chat_history.append({
+    chat_history = [
+        {
             "role": "user" if msg["role"] == "user" else "model",
-            "parts": [{"text": msg["content"]}]
-        })
+            "parts": [{"text": msg["content"]}],
+        }
+        for msg in history[-10:]
+    ]
 
-    # 3. Create Chat Session with Config
-    # We put system_instruction and tools inside the config
     chat = client.chats.create(
         model="gemini-2.5-flash-lite",
         config=GenerateContentConfig(
             system_instruction=SYSTEM_PROMPT,
-            tools=_build_tools(),
+            tools=_CACHED_TOOLS,
             temperature=0.1,
         ),
-        history=chat_history
+        history=chat_history,
     )
 
     max_iterations = 6
-    iteration = 0
-    next_input = task 
-
+    next_input = task
     last_tool_result = None
 
-    while iteration <= max_iterations:
-        iteration += 1
+    for iteration in range(1, max_iterations + 1):
         yield {"type": "thinking", "content": f"🤔 Thinking... (step {iteration})"}
 
         try:
-            # This sends the user task on step 1, 
-            # and the tool results on every step after that.
-            response = chat.send_message(next_input)
+            response = await asyncio.to_thread(chat.send_message, next_input)
         except Exception as e:
             error_msg = str(e)
             if "429" in error_msg or "RESOURCE_EXHAUSTED" in error_msg:
@@ -167,46 +163,36 @@ async def run_agent(task: str, history: list) -> AsyncGenerator[dict, None]:
 
         fn_calls = []
         text_parts = []
-        
-        # Check grounding (if you decide to use built-in search later)
-        if getattr(response.candidates[0], 'grounding_metadata', None):
-             yield {"type": "thinking", "content": "🌐 Verifying with web search..."}
 
-        # Parse the response — guard against None content/parts
         candidate = response.candidates[0]
-        parts = []
-        if candidate.content and candidate.content.parts:
-            parts = candidate.content.parts
+        if getattr(candidate, "grounding_metadata", None):
+            yield {"type": "thinking", "content": "🌐 Verifying with web search..."}
 
+        parts = candidate.content.parts if (candidate.content and candidate.content.parts) else []
         for part in parts:
             if part.function_call:
                 fn_calls.append(part.function_call)
             elif part.text:
                 text_parts.append(part.text)
 
-        # Show the model's thoughts
         if text_parts:
             combined_text = "\n".join(text_parts).strip()
             if combined_text:
                 yield {"type": "thinking", "content": combined_text}
 
-        # IF NO TOOL CALLS: We are done!
         if not fn_calls:
             answer = "\n".join(text_parts).strip()
             if not answer and last_tool_result:
-                # Model returned empty text — use last tool result as fallback
-                import json as _json
-                answer = f"Here's the result:\n\n```\n{_json.dumps(last_tool_result, indent=2, default=str)}\n```"
+                answer = f"Here's the result:\n\n```\n{json.dumps(last_tool_result, indent=2, default=str)}\n```"
             elif not answer:
                 answer = "The agent processed your request but did not return a text response."
             yield {"type": "answer", "content": answer}
             return
 
-        # IF THERE ARE TOOL CALLS: Execute them and prepare for NEXT iteration
         tool_results_for_next_round = []
         for fn_call in fn_calls:
             name = fn_call.name
-            args = dict(fn_call.args)
+            args = dict(fn_call.args or {})
 
             yield {
                 "type": "tool_call",
@@ -215,7 +201,7 @@ async def run_agent(task: str, history: list) -> AsyncGenerator[dict, None]:
                 "args": args,
             }
 
-            result = dispatch_tool(name, args)
+            result = await asyncio.to_thread(dispatch_tool, name, args)
             last_tool_result = result
 
             yield {
@@ -224,15 +210,14 @@ async def run_agent(task: str, history: list) -> AsyncGenerator[dict, None]:
                 "tool": name,
                 "result": result,
             }
-            
-            # This is where we format the result correctly for the NEW SDK
+
             tool_results_for_next_round.append(
                 genai.types.Part.from_function_response(
                     name=name,
-                    response={"result": result}
+                    response={"result": result},
                 )
             )
 
-        # Update next_input for the top of the loop
         next_input = tool_results_for_next_round
+
     yield {"type": "answer", "content": "Max steps reached. Check the wiki for details!"}
